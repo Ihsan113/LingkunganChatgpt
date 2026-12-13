@@ -1,0 +1,69 @@
+name: Build offline 3D runtime
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-runtime.yml'
+      - 'package.json'
+      - 'src/**'
+      - 'scripts/**'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Install runtime
+        run: npm install --no-audit --no-fund
+      - name: Download browser
+        run: |
+          npx remotion browser ensure
+          BROWSER=$(find node_modules -type f -name chrome-headless-shell -print -quit)
+          test -n "$BROWSER"
+          mkdir -p browser
+          cp -a "$(dirname "$BROWSER")/." browser/
+          test -x browser/chrome-headless-shell
+          ldd browser/chrome-headless-shell > browser-ldd.txt
+          ! grep -q 'not found' browser-ldd.txt
+      - name: Test 3D rendering
+        run: bash scripts/smoke.sh
+      - name: Package runtime
+        run: |
+          mkdir -p staging/runtime-linux-x64
+          cp -a package.json package-lock.json node_modules browser browser-ldd.txt src scripts README.md staging/runtime-linux-x64/
+          tar -C staging -czf runtime-linux-x64.tar.gz runtime-linux-x64
+          sha256sum runtime-linux-x64.tar.gz > runtime-linux-x64.tar.gz.sha256
+      - name: Test extracted runtime
+        run: |
+          mkdir -p "$RUNNER_TEMP/offline-test"
+          tar -xzf runtime-linux-x64.tar.gz -C "$RUNNER_TEMP/offline-test"
+          cd "$RUNNER_TEMP/offline-test/runtime-linux-x64"
+          if sudo unshare -n true; then
+            sudo unshare -n bash -c 'ip link set lo up; runuser -u runner -- env PATH="$1" bash scripts/smoke.sh' _ "$PATH"
+          else
+            echo "Network isolation unavailable; testing extracted runtime normally"
+            bash scripts/smoke.sh
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-linux-x64
+          path: |
+            runtime-linux-x64.tar.gz
+            runtime-linux-x64.tar.gz.sha256
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: render-smoke-test
+          path: |
+            out/
+            browser-ldd.txt
+            package-lock.json
+          retention-days: 7
